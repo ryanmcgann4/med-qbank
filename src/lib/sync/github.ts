@@ -31,12 +31,16 @@ export interface RepoClient {
 }
 
 export class SyncError extends Error {
-  kind: 'auth' | 'not_found' | 'empty' | 'network' | 'other';
+  kind: 'auth' | 'not_found' | 'empty' | 'network' | 'server' | 'other';
   constructor(kind: SyncError['kind'], message: string) {
     super(message);
     this.kind = kind;
   }
 }
+
+/** Waits before each retry of a GitHub server error (5xx). */
+export const RETRY_DELAYS_MS = [1_000, 3_000, 8_000];
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export class GitHubClient implements RepoClient {
   private cfg: SyncConfig;
@@ -47,10 +51,9 @@ export class GitHubClient implements RepoClient {
     this.userAgent = userAgent;
   }
 
-  private async call(path: string, init: RequestInit & { raw?: boolean } = {}): Promise<Response> {
-    let res: Response;
+  private async send(path: string, init: RequestInit & { raw?: boolean }): Promise<Response> {
     try {
-      res = await fetch(`https://api.github.com/repos/${this.cfg.repo}${path}`, {
+      return await fetch(`https://api.github.com/repos/${this.cfg.repo}${path}`, {
         ...init,
         cache: 'no-store',
         headers: {
@@ -64,6 +67,18 @@ export class GitHubClient implements RepoClient {
     } catch {
       throw new SyncError('network', "Couldn't reach GitHub. You may be offline.");
     }
+  }
+
+  private async call(path: string, init: RequestInit & { raw?: boolean } = {}): Promise<Response> {
+    let res = await this.send(path, init);
+    // GitHub's API returns the odd 500/502/503/504, especially right after writing
+    // objects. Every request sync makes is safe to repeat (blobs, trees and commits
+    // are content-addressed; the ref update is a fast-forward), so try again.
+    for (let i = 0; i < RETRY_DELAYS_MS.length && res.status >= 500; i++) {
+      await sleep(RETRY_DELAYS_MS[i]);
+      res = await this.send(path, init);
+    }
+    if (res.status >= 500) throw new SyncError('server', `GitHub is having trouble right now (error ${res.status}). Sync will try again in a few minutes.`);
     if (res.status === 401) throw new SyncError('auth', 'GitHub rejected the token. It may have expired; create a new one.');
     if (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0') throw new SyncError('other', 'GitHub rate limit reached; sync will retry later.');
     if (res.status === 403 || res.status === 404) {
